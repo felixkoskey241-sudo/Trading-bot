@@ -1,0 +1,1280 @@
+#!/usr/bin/env python3
+"""
+DERIV MULTI-ACCOUNT WITHDRAWAL SYSTEM v3.0 - CORRECTED
+======================================================
+Human-mimicry Playwright automation with:
+- Persistent browser contexts (bypass login/2FA)
+- Browser-based email scraping (no IMAP)
+- Self-healing text-based selectors
+- Proxy-to-account binding
+- Stealth mode & VPS-ready
+- PostgreSQL tracking
+
+Author: Advanced Automation System
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import random
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+from urllib.parse import quote_plus
+
+import asyncpg
+from playwright.async_api import (
+    async_playwright,
+    Browser,
+    BrowserContext,
+    Page,
+    Playwright,
+    TimeoutError as PlaywrightTimeout,
+)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# LOGGING
+# ═══════════════════════════════════════════════════════════════════════════════
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)-8s | %(name)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+log = logging.getLogger("DerivSystem")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CONFIGURATION
+# ═══════════════════════════════════════════════════════════════════════════════
+
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:pass@localhost/deriv_automation")
+HEADED_MODE = os.getenv("HEADED_MODE", "false").lower() == "true"
+SCREENSHOT_DIR = Path("screenshots")
+SESSION_DIR = Path("sessions")
+
+SCREENSHOT_DIR.mkdir(exist_ok=True)
+SESSION_DIR.mkdir(exist_ok=True)
+
+# Human-like delays (milliseconds)
+TYPING_DELAY = (80, 150)
+CLICK_DELAY = (200, 500)
+PAGE_LOAD_DELAY = (1500, 3000)
+VERIFICATION_TIMEOUT = 180  # seconds to wait for verification email
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DATA MODELS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class ProxyConfig:
+    """Proxy configuration for an account."""
+    ip: str
+    port: int
+    username: Optional[str] = None
+    password: Optional[str] = None
+    country: Optional[str] = None  # e.g., "DE", "US", "KE"
+    
+    @property
+    def url(self) -> str:
+        """Format proxy URL for Playwright."""
+        if self.username and self.password:
+            return f"http://{self.username}:{self.password}@{self.ip}:{self.port}"
+        return f"http://{self.ip}:{self.port}"
+    
+    @property
+    def server(self) -> str:
+        """Proxy server for Playwright context."""
+        return f"{self.ip}:{self.port}"
+
+
+@dataclass
+class AccountConfig:
+    """Complete account configuration."""
+    account_id: int
+    email: str
+    password: str
+    email_provider: str  # "gmail" or "outlook"
+    email_password: str
+    withdraw_amount: float
+    withdraw_method: str  # "crypto", "bank", etc.
+    withdraw_address: str
+    proxy: Optional[ProxyConfig] = None
+    interval_hours: int = 24
+    status: str = "active"
+    session_file: Optional[Path] = None
+    
+    def __post_init__(self):
+        """Set session file path."""
+        if self.session_file is None:
+            safe_email = self.email.replace("@", "_").replace(".", "_")
+            self.session_file = SESSION_DIR / f"{safe_email}_session.json"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DATABASE LAYER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class Database:
+    """PostgreSQL database manager with connection pooling."""
+    
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self._pool: Optional[asyncpg.Pool] = None
+    
+    async def connect(self):
+        """Create connection pool."""
+        self._pool = await asyncpg.create_pool(
+            self.dsn,
+            min_size=2,
+            max_size=10,
+            command_timeout=60
+        )
+        log.info("✅ Database connected")
+    
+    async def close(self):
+        """Close connection pool."""
+        if self._pool:
+            await self._pool.close()
+            log.info("Database connection closed")
+    
+    async def apply_schema(self):
+        """Create tables if they don't exist."""
+        schema = """
+        CREATE TABLE IF NOT EXISTS accounts (
+            account_id SERIAL PRIMARY KEY,
+            email VARCHAR(255) UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            email_provider VARCHAR(50) NOT NULL,
+            email_password TEXT NOT NULL,
+            withdraw_amount DECIMAL(10,2) NOT NULL,
+            withdraw_method VARCHAR(50) NOT NULL,
+            withdraw_address TEXT NOT NULL,
+            proxy_ip VARCHAR(50),
+            proxy_port INTEGER,
+            proxy_username VARCHAR(100),
+            proxy_password TEXT,
+            proxy_country VARCHAR(10),
+            interval_hours INTEGER DEFAULT 24,
+            status VARCHAR(20) DEFAULT 'active',
+            last_run_at TIMESTAMPTZ,
+            next_run_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        
+        CREATE TABLE IF NOT EXISTS withdrawal_runs (
+            run_id SERIAL PRIMARY KEY,
+            account_id INTEGER REFERENCES accounts(account_id) ON DELETE CASCADE,
+            started_at TIMESTAMPTZ DEFAULT NOW(),
+            finished_at TIMESTAMPTZ,
+            status VARCHAR(20),
+            balance_before DECIMAL(10,2),
+            amount_withdrawn DECIMAL(10,2),
+            error_message TEXT,
+            screenshot_path TEXT,
+            verification_method VARCHAR(50),
+            duration_seconds INTEGER
+        );
+        
+        CREATE INDEX IF NOT EXISTS idx_accounts_next_run ON accounts(next_run_at) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email);
+        CREATE INDEX IF NOT EXISTS idx_runs_account ON withdrawal_runs(account_id);
+        CREATE INDEX IF NOT EXISTS idx_runs_status ON withdrawal_runs(status);
+        """
+        
+        async with self._pool.acquire() as conn:
+            await conn.execute(schema)
+        
+        log.info("✅ Database schema applied")
+    
+    async def get_account(self, account_id: int) -> Optional[AccountConfig]:
+        """Fetch single account by ID."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM accounts WHERE account_id = $1",
+                account_id
+            )
+        
+        if not row:
+            return None
+        
+        proxy = None
+        if row['proxy_ip']:
+            proxy = ProxyConfig(
+                ip=row['proxy_ip'],
+                port=row['proxy_port'],
+                username=row['proxy_username'],
+                password=row['proxy_password'],
+                country=row['proxy_country']
+            )
+        
+        return AccountConfig(
+            account_id=row['account_id'],
+            email=row['email'],
+            password=row['password'],
+            email_provider=row['email_provider'],
+            email_password=row['email_password'],
+            withdraw_amount=float(row['withdraw_amount']),
+            withdraw_method=row['withdraw_method'],
+            withdraw_address=row['withdraw_address'],
+            proxy=proxy,
+            interval_hours=row['interval_hours'],
+            status=row['status']
+        )
+    
+    async def get_due_accounts(self) -> List[AccountConfig]:
+        """Get accounts due for withdrawal."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT * FROM accounts
+                WHERE status = 'active'
+                AND (next_run_at IS NULL OR next_run_at <= NOW())
+                ORDER BY next_run_at NULLS FIRST
+            """)
+        
+        accounts = []
+        for row in rows:
+            proxy = None
+            if row['proxy_ip']:
+                proxy = ProxyConfig(
+                    ip=row['proxy_ip'],
+                    port=row['proxy_port'],
+                    username=row['proxy_username'],
+                    password=row['proxy_password'],
+                    country=row['proxy_country']
+                )
+            
+            accounts.append(AccountConfig(
+                account_id=row['account_id'],
+                email=row['email'],
+                password=row['password'],
+                email_provider=row['email_provider'],
+                email_password=row['email_password'],
+                withdraw_amount=float(row['withdraw_amount']),
+                withdraw_method=row['withdraw_method'],
+                withdraw_address=row['withdraw_address'],
+                proxy=proxy,
+                interval_hours=row['interval_hours'],
+                status=row['status']
+            ))
+        
+        return accounts
+    
+    async def start_run(self, account_id: int, balance: Optional[float] = None) -> int:
+        """Record start of withdrawal run."""
+        async with self._pool.acquire() as conn:
+            run_id = await conn.fetchval("""
+                INSERT INTO withdrawal_runs (account_id, balance_before)
+                VALUES ($1, $2)
+                RETURNING run_id
+            """, account_id, balance)
+        
+        return run_id
+    
+    async def finish_run(
+        self,
+        run_id: int,
+        account_id: int,
+        status: str,
+        amount: Optional[float] = None,
+        error: Optional[str] = None,
+        screenshot: Optional[str] = None,
+        verification_method: Optional[str] = None,
+        interval_hours: int = 24
+    ):
+        """Record completion of withdrawal run."""
+        async with self._pool.acquire() as conn:
+            # Update run record
+            await conn.execute("""
+                UPDATE withdrawal_runs
+                SET finished_at = NOW(),
+                    status = $2,
+                    amount_withdrawn = $3,
+                    error_message = $4,
+                    screenshot_path = $5,
+                    verification_method = $6,
+                    duration_seconds = EXTRACT(EPOCH FROM (NOW() - started_at))
+                WHERE run_id = $1
+            """, run_id, status, amount, error, screenshot, verification_method)
+            
+            # Update account next_run_at
+            if status == "success":
+                await conn.execute("""
+                    UPDATE accounts
+                    SET last_run_at = NOW(),
+                        next_run_at = NOW() + INTERVAL '1 hour' * $2
+                    WHERE account_id = $1
+                """, account_id, interval_hours)
+            elif status == "insufficient_funds":
+                # Retry in 24 hours
+                await conn.execute("""
+                    UPDATE accounts
+                    SET next_run_at = NOW() + INTERVAL '24 hours'
+                    WHERE account_id = $1
+                """, account_id)
+            else:
+                # Failed - retry in 1 hour
+                await conn.execute("""
+                    UPDATE accounts
+                    SET next_run_at = NOW() + INTERVAL '1 hour'
+                    WHERE account_id = $1
+                """, account_id)
+    
+    async def cleanup_old_runs(self, days: int = 30) -> int:
+        """Delete old withdrawal runs."""
+        async with self._pool.acquire() as conn:
+            result = await conn.execute("""
+                DELETE FROM withdrawal_runs
+                WHERE started_at < NOW() - INTERVAL '1 day' * $1
+            """, days)
+        
+        deleted = int(result.split()[-1])
+        log.info(f"Cleaned up {deleted} old runs (>{days} days)")
+        return deleted
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BROWSER CONTEXT MANAGER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class BrowserManager:
+    """Manages persistent browser contexts with stealth."""
+    
+    # Class-level session locks to prevent race conditions
+    _session_locks: Dict[str, asyncio.Lock] = {}
+    
+    @staticmethod
+    async def create_context(
+        browser: Browser,
+        cfg: AccountConfig,
+        load_session: bool = True
+    ) -> BrowserContext:
+        """Create browser context with proxy and stealth."""
+        
+        # Base context options
+        context_options = {
+            "viewport": {"width": 1920, "height": 1080},
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "locale": "en-US",
+            "timezone_id": "America/New_York",
+            "permissions": ["geolocation", "notifications"],
+            "geolocation": {"latitude": 40.7128, "longitude": -74.0060},
+        }
+        
+        # Add proxy if configured
+        if cfg.proxy:
+            context_options["proxy"] = {
+                "server": cfg.proxy.server,
+            }
+            if cfg.proxy.username and cfg.proxy.password:
+                context_options["proxy"]["username"] = cfg.proxy.username
+                context_options["proxy"]["password"] = cfg.proxy.password
+            
+            log.info(f"[{cfg.email}] Using proxy: {cfg.proxy.country} {cfg.proxy.ip}")
+        
+        # Load saved session if exists
+        if load_session and cfg.session_file.exists():
+            try:
+                context_options["storage_state"] = str(cfg.session_file)
+                log.info(f"[{cfg.email}] Loaded session from {cfg.session_file}")
+            except Exception as e:
+                log.warning(f"[{cfg.email}] Could not load session: {e}")
+        
+        context = await browser.new_context(**context_options)
+        
+        # Inject stealth scripts
+        await context.add_init_script("""
+            // Overwrite navigator.webdriver
+            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+            
+            // Overwrite plugins
+            Object.defineProperty(navigator, 'plugins', {
+                get: () => [1, 2, 3, 4, 5]
+            });
+            
+            // Overwrite languages
+            Object.defineProperty(navigator, 'languages', {
+                get: () => ['en-US', 'en']
+            });
+            
+            // Chrome runtime
+            window.chrome = {runtime: {}};
+            
+            // Permissions
+            const originalQuery = window.navigator.permissions.query;
+            window.navigator.permissions.query = (parameters) => (
+                parameters.name === 'notifications' ?
+                Promise.resolve({state: Notification.permission}) :
+                originalQuery(parameters)
+            );
+        """)
+        
+        return context
+    
+    @staticmethod
+    async def save_session(context: BrowserContext, cfg: AccountConfig):
+        """Save browser session state with file locking."""
+        session_key = str(cfg.session_file)
+        
+        # Get or create lock for this session file
+        if session_key not in BrowserManager._session_locks:
+            BrowserManager._session_locks[session_key] = asyncio.Lock()
+        
+        async with BrowserManager._session_locks[session_key]:
+            try:
+                storage_state = await context.storage_state()
+                cfg.session_file.write_text(json.dumps(storage_state, indent=2))
+                log.info(f"[{cfg.email}] Session saved to {cfg.session_file}")
+            except Exception as e:
+                log.error(f"[{cfg.email}] Failed to save session: {e}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# HUMAN-LIKE HELPERS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def human_delay(min_ms: int = 500, max_ms: int = 1500):
+    """Random delay to mimic human behavior."""
+    await asyncio.sleep(random.randint(min_ms, max_ms) / 1000)
+
+
+async def human_type(page: Page, selector: str, text: str):
+    """Type text with human-like delays."""
+    element = page.locator(selector).first
+    await element.click()
+    await human_delay(200, 400)
+    
+    for char in text:
+        await element.press_sequentially(char, delay=random.randint(*TYPING_DELAY))
+    
+    await human_delay(300, 600)
+
+
+async def safe_click(page: Page, selector: str, timeout: int = 10000) -> bool:
+    """Click element with retry logic."""
+    try:
+        element = page.locator(selector).first
+        await element.wait_for(state="visible", timeout=timeout)
+        await element.scroll_into_view_if_needed()
+        await human_delay(*CLICK_DELAY)
+        await element.click()
+        await human_delay(500, 1000)
+        return True
+    except Exception as e:
+        log.warning(f"Click failed on {selector}: {e}")
+        return False
+
+
+async def take_screenshot(page: Page, cfg: AccountConfig, label: str = "") -> str:
+    """Take screenshot and return path."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_email = cfg.email.replace("@", "_").replace(".", "_")
+    filename = f"{safe_email}_{label}_{timestamp}.png" if label else f"{safe_email}_{timestamp}.png"
+    path = SCREENSHOT_DIR / filename
+    
+    await page.screenshot(path=str(path), full_page=True)
+    log.info(f"[{cfg.email}] Screenshot saved: {path}")
+    return str(path)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EMAIL SCRAPER (BROWSER-BASED)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class EmailScraper:
+    """Browser-based email scraping for verification codes/links."""
+    
+    GMAIL_URL = "https://mail.google.com"
+    OUTLOOK_URL = "https://outlook.live.com/mail"
+    
+    @staticmethod
+    async def login_email(page: Page, cfg: AccountConfig, max_retries: int = 3) -> bool:
+        """Log into email provider with retry logic."""
+        for attempt in range(max_retries):
+            try:
+                if cfg.email_provider == "gmail":
+                    result = await EmailScraper._login_gmail(page, cfg)
+                elif cfg.email_provider == "outlook":
+                    result = await EmailScraper._login_outlook(page, cfg)
+                else:
+                    log.error(f"[{cfg.email}] Unsupported email provider: {cfg.email_provider}")
+                    return False
+                
+                if result:
+                    return True
+                
+                # Exponential backoff
+                if attempt < max_retries - 1:
+                    wait_time = (2 ** attempt) * 2
+                    log.warning(f"[{cfg.email}] Email login attempt {attempt + 1} failed, retrying in {wait_time}s")
+                    await asyncio.sleep(wait_time)
+                
+            except Exception as e:
+                log.error(f"[{cfg.email}] Email login error (attempt {attempt + 1}): {e}")
+                if attempt < max_retries - 1:
+                    wait_time = (2 ** attempt) * 2
+                    await asyncio.sleep(wait_time)
+        
+        return False
+    
+    @staticmethod
+    async def _login_gmail(page: Page, cfg: AccountConfig) -> bool:
+        """Log into Gmail."""
+        await page.goto(EmailScraper.GMAIL_URL, wait_until="networkidle")
+        await human_delay(*PAGE_LOAD_DELAY)
+        
+        # Check if already logged in
+        if await page.locator("text=Compose").count() > 0:
+            log.info(f"[{cfg.email}] Already logged into Gmail")
+            return True
+        
+        # Email input
+        email_selectors = [
+            "input[type='email']",
+            "input[name='identifier']",
+            "#identifierId"
+        ]
+        
+        for selector in email_selectors:
+            if await page.locator(selector).count() > 0:
+                await human_type(page, selector, cfg.email)
+                await safe_click(page, "button:has-text('Next')")
+                await human_delay(2000, 3000)
+                break
+        
+        # Password input
+        password_selectors = [
+            "input[type='password']",
+            "input[name='password']",
+            "#password input"
+        ]
+        
+        for selector in password_selectors:
+            if await page.locator(selector).count() > 0:
+                await human_type(page, selector, cfg.email_password)
+                await safe_click(page, "button:has-text('Next')")
+                await human_delay(3000, 5000)
+                break
+        
+        # Verify login success
+        success = await page.locator("text=Compose").count() > 0
+        if success:
+            log.info(f"[{cfg.email}] Gmail login successful")
+        else:
+            log.error(f"[{cfg.email}] Gmail login failed")
+        
+        return success
+    
+    @staticmethod
+    async def _login_outlook(page: Page, cfg: AccountConfig) -> bool:
+        """Log into Outlook."""
+        await page.goto(EmailScraper.OUTLOOK_URL, wait_until="networkidle")
+        await human_delay(*PAGE_LOAD_DELAY)
+        
+        # Check if already logged in
+        if await page.locator("button:has-text('New mail')").count() > 0:
+            log.info(f"[{cfg.email}] Already logged into Outlook")
+            return True
+        
+        # Email input
+        await human_type(page, "input[type='email']", cfg.email)
+        await safe_click(page, "input[type='submit']")
+        await human_delay(2000, 3000)
+        
+        # Password input
+        await human_type(page, "input[type='password']", cfg.email_password)
+        await safe_click(page, "input[type='submit']")
+        await human_delay(3000, 5000)
+        
+        # Verify login success
+        success = await page.locator("button:has-text('New mail')").count() > 0
+        if success:
+            log.info(f"[{cfg.email}] Outlook login successful")
+        else:
+            log.error(f"[{cfg.email}] Outlook login failed")
+        
+        return success
+    
+    @staticmethod
+    async def get_verification_link(page: Page, cfg: AccountConfig, timeout: int = VERIFICATION_TIMEOUT) -> Optional[str]:
+        """Extract verification link from latest Deriv email."""
+        start_time = asyncio.get_event_loop().time()
+        
+        while (asyncio.get_event_loop().time() - start_time) < timeout:
+            try:
+                if cfg.email_provider == "gmail":
+                    link = await EmailScraper._extract_gmail_link(page)
+                else:
+                    link = await EmailScraper._extract_outlook_link(page)
+                
+                if link:
+                    log.info(f"[{cfg.email}] Found verification link")
+                    return link
+                
+                # Refresh inbox
+                await page.reload(wait_until="networkidle")
+                await human_delay(5000, 8000)
+                
+            except Exception as e:
+                log.warning(f"[{cfg.email}] Error checking email: {e}")
+                await human_delay(5000, 8000)
+        
+        log.warning(f"[{cfg.email}] Verification link not found within {timeout}s")
+        return None
+    
+    @staticmethod
+    async def _extract_gmail_link(page: Page) -> Optional[str]:
+        """Extract verification link from Gmail inbox."""
+        # Look for unread Deriv email
+        deriv_email_selectors = [
+            "tr.zA:has(span:has-text('Deriv'))",
+            "tr:has(span:text-is('noreply@deriv.com'))",
+            "div[role='main'] tr:has-text('Deriv')"
+        ]
+        
+        for selector in deriv_email_selectors:
+            emails = page.locator(selector)
+            count = await emails.count()
+            
+            if count > 0:
+                # Click first unread Deriv email
+                await emails.first.click()
+                await human_delay(2000, 3000)
+                
+                # Extract verification link
+                email_body = page.locator("[role='main']")
+                links = await email_body.locator("a").all()
+                
+                for link in links:
+                    href = await link.get_attribute("href")
+                    if href and "deriv.com" in href and ("verif" in href.lower() or "token" in href.lower()):
+                        return href
+        
+        return None
+    
+    @staticmethod
+    async def _extract_outlook_link(page: Page) -> Optional[str]:
+        """Extract verification link from Outlook inbox."""
+        # Look for unread Deriv email
+        deriv_emails = page.locator("div[role='listitem']:has-text('Deriv')")
+        count = await deriv_emails.count()
+        
+        if count > 0:
+            await deriv_emails.first.click()
+            await human_delay(2000, 3000)
+            
+            # Extract verification link
+            email_body = page.locator("[role='region']")
+            links = await email_body.locator("a").all()
+            
+            for link in links:
+                href = await link.get_attribute("href")
+                if href and "deriv.com" in href and ("verif" in href.lower() or "token" in href.lower()):
+                    return href
+        
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DERIV AUTOMATION
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class DerivAutomation:
+    """Core Deriv automation with self-healing selectors."""
+    
+    @staticmethod
+    async def login(page: Page, cfg: AccountConfig) -> bool:
+        """Log into Deriv account."""
+        try:
+            await page.goto("https://app.deriv.com", wait_until="networkidle")
+            await human_delay(*PAGE_LOAD_DELAY)
+            
+            # Check if already logged in (FIXED: use locator().count())
+            if await page.locator("text=Cashier").count() > 0:
+                log.info(f"[{cfg.email}] Already logged into Deriv")
+                return True
+            
+            # Click login button
+            login_selectors = [
+                "button:has-text('Log in')",
+                "a:has-text('Log in')",
+                "[data-testid='dt_login_button']"
+            ]
+            
+            for selector in login_selectors:
+                if await safe_click(page, selector):
+                    break
+            
+            await human_delay(1000, 2000)
+            
+            # Enter email
+            await human_type(page, "input[name='email']", cfg.email)
+            
+            # Enter password
+            await human_type(page, "input[name='password']", cfg.password)
+            
+            # Click submit
+            await safe_click(page, "button[type='submit']")
+            await human_delay(3000, 5000)
+            
+            # Verify login (FIXED: use locator().count())
+            success = await page.locator("text=Cashier").count() > 0
+            if success:
+                log.info(f"[{cfg.email}] Deriv login successful")
+            else:
+                log.error(f"[{cfg.email}] Deriv login failed")
+            
+            return success
+            
+        except Exception as e:
+            log.error(f"[{cfg.email}] Login error: {e}")
+            return False
+    
+    @staticmethod
+    async def get_balance(page: Page) -> Optional[float]:
+        """Extract current balance."""
+        try:
+            balance_selectors = [
+                "[data-testid='dt_balance']",
+                ".acc-info__balance",
+                "div:has-text('Balance'):near(span)"
+            ]
+            
+            for selector in balance_selectors:
+                element = page.locator(selector).first
+                if await element.count() > 0:
+                    text = await element.inner_text()
+                    # Extract number
+                    match = re.search(r'[\d,]+\.?\d*', text)
+                    if match:
+                        balance = float(match.group().replace(',', ''))
+                        log.info(f"Balance: ${balance:.2f}")
+                        return balance
+            
+            return None
+            
+        except Exception as e:
+            log.warning(f"Could not extract balance: {e}")
+            return None
+    
+    @staticmethod
+    async def navigate_to_cashier(page: Page) -> bool:
+        """Navigate to withdrawal cashier."""
+        try:
+            # Click Cashier
+            if not await safe_click(page, "text=Cashier"):
+                return False
+            
+            await human_delay(2000, 3000)
+            
+            # Click Withdrawal
+            withdraw_selectors = [
+                "text=Withdrawal",
+                "a:has-text('Withdrawal')",
+                "[data-testid='dt_cashier_withdrawal']"
+            ]
+            
+            for selector in withdraw_selectors:
+                if await safe_click(page, selector):
+                    await human_delay(2000, 3000)
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            log.error(f"Navigate to cashier failed: {e}")
+            return False
+    
+    @staticmethod
+    async def handle_verification_gate(
+        page: Page,
+        cfg: AccountConfig,
+        browser: Browser
+    ) -> bool:
+        """Handle email verification if required."""
+        try:
+            # Check if verification is needed
+            verification_indicators = [
+                "text=Verify your email",
+                "text=Email verification required",
+                "text=We've sent you an email"
+            ]
+            
+            needs_verification = False
+            for indicator in verification_indicators:
+                if await page.locator(indicator).count() > 0:
+                    needs_verification = True
+                    break
+            
+            if not needs_verification:
+                log.info(f"[{cfg.email}] No verification needed")
+                return True
+            
+            log.info(f"[{cfg.email}] Verification required - checking email")
+            
+            # Open email in new tab
+            email_page = await browser.new_page()
+            
+            try:
+                # Login to email
+                if not await EmailScraper.login_email(email_page, cfg):
+                    return False
+                
+                # Get verification link
+                verification_link = await EmailScraper.get_verification_link(email_page, cfg)
+                
+                if not verification_link:
+                    log.error(f"[{cfg.email}] Verification link not found")
+                    return False
+                
+                # Navigate to verification link in original tab
+                await page.goto(verification_link, wait_until="networkidle")
+                await human_delay(3000, 5000)
+                
+                log.info(f"[{cfg.email}] Verification completed")
+                return True
+                
+            finally:
+                await email_page.close()
+            
+        except Exception as e:
+            log.error(f"[{cfg.email}] Verification handling failed: {e}")
+            return False
+    
+    @staticmethod
+    async def select_withdrawal_method(page: Page, method: str) -> bool:
+        """Select withdrawal method (crypto/bank/etc)."""
+        try:
+            # Look for method selector
+            method_selectors = [
+                f"text={method}",
+                f"div:has-text('{method}')",
+                f"button:has-text('{method}')"
+            ]
+            
+            for selector in method_selectors:
+                if await safe_click(page, selector):
+                    await human_delay(1000, 2000)
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            log.error(f"Method selection failed: {e}")
+            return False
+    
+    @staticmethod
+    async def fill_withdrawal_form(
+        page: Page,
+        amount: float,
+        address: str
+    ) -> bool:
+        """Fill withdrawal form."""
+        try:
+            # Enter amount
+            amount_selectors = [
+                "input[name='amount']",
+                "input[placeholder*='amount']",
+                "input[type='number']"
+            ]
+            
+            for selector in amount_selectors:
+                if await page.locator(selector).count() > 0:
+                    await human_type(page, selector, str(amount))
+                    break
+            
+            await human_delay(500, 1000)
+            
+            # Enter address/account
+            address_selectors = [
+                "input[name='address']",
+                "input[name='account']",
+                "input[placeholder*='address']",
+                "input[placeholder*='account']"
+            ]
+            
+            for selector in address_selectors:
+                if await page.locator(selector).count() > 0:
+                    await human_type(page, selector, address)
+                    break
+            
+            await human_delay(500, 1000)
+            return True
+            
+        except Exception as e:
+            log.error(f"Form fill failed: {e}")
+            return False
+    
+    @staticmethod
+    async def confirm_withdrawal(page: Page) -> bool:
+        """Confirm and submit withdrawal."""
+        try:
+            # Click submit/confirm
+            confirm_selectors = [
+                "button:has-text('Withdraw')",
+                "button:has-text('Confirm')",
+                "button:has-text('Submit')",
+                "button[type='submit']"
+            ]
+            
+            for selector in confirm_selectors:
+                if await safe_click(page, selector):
+                    await human_delay(3000, 5000)
+                    break
+            
+            # Check for success
+            success_indicators = [
+                "text=successful",
+                "text=completed",
+                "text=processed"
+            ]
+            
+            for indicator in success_indicators:
+                if await page.locator(indicator).count() > 0:
+                    log.info("Withdrawal confirmed")
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            log.error(f"Confirmation failed: {e}")
+            return False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MAIN WITHDRAWAL ORCHESTRATOR
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def process_withdrawal(
+    cfg: AccountConfig,
+    db: Database,
+    browser: Browser
+) -> bool:
+    """Complete withdrawal process for one account."""
+    
+    log.info(f"[{cfg.email}] ═══ Starting withdrawal ${cfg.withdraw_amount} ═══")
+    
+    run_id = None
+    context = None
+    page = None
+    
+    try:
+        # Create browser context
+        load_existing_session = not HEADED_MODE
+        context = await BrowserManager.create_context(browser, cfg, load_session=load_existing_session)
+        page = await context.new_page()
+        
+        try:
+            # Step 1: Login to Deriv
+            if not await DerivAutomation.login(page, cfg):
+                raise Exception("Deriv login failed")
+            
+            # Save session after successful login
+            if not HEADED_MODE:
+                await BrowserManager.save_session(context, cfg)
+            
+            await human_delay(*PAGE_LOAD_DELAY)
+            
+            # Step 2: Get balance
+            balance = await DerivAutomation.get_balance(page)
+            run_id = await db.start_run(cfg.account_id, balance)
+            
+            # Step 3: Balance check
+            if balance is not None and balance < cfg.withdraw_amount:
+                log.warning(
+                    f"[{cfg.email}] Insufficient balance: "
+                    f"${balance:.2f} < ${cfg.withdraw_amount:.2f}"
+                )
+                await db.finish_run(
+                    run_id=run_id,
+                    account_id=cfg.account_id,
+                    status="insufficient_funds",
+                    error=f"Balance ${balance:.2f} < ${cfg.withdraw_amount:.2f}",
+                    interval_hours=cfg.interval_hours
+                )
+                return False
+            
+            # Step 4: Navigate to cashier
+            if not await DerivAutomation.navigate_to_cashier(page):
+                raise Exception("Failed to navigate to cashier")
+            
+            # Step 5: Handle verification gate
+            if not await DerivAutomation.handle_verification_gate(page, cfg, browser):
+                raise Exception("Email verification failed")
+            
+            # Step 6: Select method
+            if not await DerivAutomation.select_withdrawal_method(page, cfg.withdraw_method):
+                raise Exception("Method selection failed")
+            
+            # Step 7: Fill form
+            if not await DerivAutomation.fill_withdrawal_form(
+                page,
+                cfg.withdraw_amount,
+                cfg.withdraw_address
+            ):
+                raise Exception("Form filling failed")
+            
+            # Step 8: Confirm
+            screenshot = await take_screenshot(page, cfg, "before_confirm")
+            
+            if not await DerivAutomation.confirm_withdrawal(page):
+                raise Exception("Confirmation failed")
+            
+            # Step 9: Success screenshot
+            screenshot = await take_screenshot(page, cfg, "success")
+            
+            await db.finish_run(
+                run_id=run_id,
+                account_id=cfg.account_id,
+                status="success",
+                amount=cfg.withdraw_amount,
+                screenshot=screenshot,
+                verification_method="email_link",
+                interval_hours=cfg.interval_hours
+            )
+            
+            log.info(f"[{cfg.email}] ✅ Withdrawal successful")
+            return True
+            
+        finally:
+            if context:
+                await context.close()
+    
+    except Exception as e:
+        log.error(f"[{cfg.email}] ❌ Error: {e}")
+        
+        if run_id:
+            screenshot = None
+            if page:
+                try:
+                    screenshot = await take_screenshot(page, cfg, "error")
+                except:
+                    pass
+            
+            await db.finish_run(
+                run_id=run_id,
+                account_id=cfg.account_id,
+                status="failed",
+                error=str(e)[:500],
+                screenshot=screenshot,
+                interval_hours=cfg.interval_hours
+            )
+        
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SCHEDULER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def run_scheduler(
+    db: Database,
+    max_workers: int = 3,
+    poll_interval: int = 60
+):
+    """Main scheduler loop."""
+    
+    log.info(f"Scheduler started (workers={max_workers}, poll={poll_interval}s)")
+    
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=not HEADED_MODE)
+        
+        try:
+            while True:
+                accounts = await db.get_due_accounts()
+                
+                if not accounts:
+                    log.info(f"No accounts due - sleeping {poll_interval}s")
+                    await asyncio.sleep(poll_interval)
+                    continue
+                
+                log.info(f"Processing {len(accounts)} account(s)")
+                
+                # Process accounts with concurrency limit
+                semaphore = asyncio.Semaphore(max_workers)
+                
+                async def process_with_limit(cfg: AccountConfig):
+                    async with semaphore:
+                        await process_withdrawal(cfg, db, browser)
+                
+                await asyncio.gather(*[process_with_limit(acc) for acc in accounts])
+                
+                await asyncio.sleep(poll_interval)
+        
+        finally:
+            await browser.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def setup_mode(db: Database):
+    """Interactive account setup in headed mode."""
+    log.info("=== SETUP MODE (HEADED) ===")
+    log.info("You will manually log into Deriv and Gmail/Outlook once.")
+    log.info("Sessions will be saved for future automated runs.")
+    
+    email = input("\nDeriv Email: ").strip()
+    password = input("Deriv Password: ").strip()
+    email_provider = input("Email Provider (gmail/outlook): ").strip().lower()
+    email_password = input(f"{email_provider.title()} Password: ").strip()
+    withdraw_amount = float(input("Withdrawal Amount: ").strip())
+    withdraw_method = input("Withdrawal Method (crypto/bank): ").strip()
+    withdraw_address = input("Withdrawal Address/Account: ").strip()
+    
+    # Optional proxy
+    use_proxy = input("Use proxy? (y/n): ").strip().lower() == 'y'
+    proxy = None
+    
+    if use_proxy:
+        proxy_ip = input("Proxy IP: ").strip()
+        proxy_port = int(input("Proxy Port: ").strip())
+        proxy_user = input("Proxy Username (optional): ").strip() or None
+        proxy_pass = input("Proxy Password (optional): ").strip() or None
+        proxy_country = input("Proxy Country Code (e.g., DE, US): ").strip() or None
+        
+        proxy = ProxyConfig(
+            ip=proxy_ip,
+            port=proxy_port,
+            username=proxy_user,
+            password=proxy_pass,
+            country=proxy_country
+        )
+    
+    cfg = AccountConfig(
+        account_id=0,  # temp
+        email=email,
+        password=password,
+        email_provider=email_provider,
+        email_password=email_password,
+        withdraw_amount=withdraw_amount,
+        withdraw_method=withdraw_method,
+        withdraw_address=withdraw_address,
+        proxy=proxy
+    )
+    
+    log.info("\n=== Opening browser for manual login ===")
+    log.info("1. Log into Deriv")
+    log.info("2. Log into your email")
+    log.info("3. Close the browser when done")
+    log.info("Sessions will be saved automatically.\n")
+    
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=False)  # Force headed
+        context = await BrowserManager.create_context(browser, cfg, load_session=False)
+        
+        # Open Deriv
+        deriv_page = await context.new_page()
+        await deriv_page.goto("https://app.deriv.com")
+        
+        # Open email
+        email_page = await context.new_page()
+        if email_provider == "gmail":
+            await email_page.goto(EmailScraper.GMAIL_URL)
+        else:
+            await email_page.goto(EmailScraper.OUTLOOK_URL)
+        
+        input("\n✅ Press ENTER when you've logged into both sites...")
+        
+        # Save session
+        await BrowserManager.save_session(context, cfg)
+        
+        await context.close()
+        await browser.close()
+    
+    # Save to database
+    async with db._pool.acquire() as conn:
+        account_id = await conn.fetchval("""
+            INSERT INTO accounts (
+                email, password, email_provider, email_password,
+                withdraw_amount, withdraw_method, withdraw_address,
+                proxy_ip, proxy_port, proxy_username, proxy_password, proxy_country,
+                status
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'active')
+            RETURNING account_id
+        """, 
+            email, password, email_provider, email_password,
+            withdraw_amount, withdraw_method, withdraw_address,
+            proxy.ip if proxy else None,
+            proxy.port if proxy else None,
+            proxy.username if proxy else None,
+            proxy.password if proxy else None,
+            proxy.country if proxy else None
+        )
+    
+    log.info(f"✅ Account #{account_id} saved!")
+    log.info("You can now run automated withdrawals with --mode scheduler")
+
+
+async def main():
+    """CLI entry point."""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Deriv Multi-Account Withdrawal System v3.0")
+    parser.add_argument("--mode", choices=["setup", "scheduler", "once"], help="Operation mode")
+    parser.add_argument("--account-id", type=int, help="Process specific account (once mode)")
+    parser.add_argument("--workers", type=int, default=3, help="Max concurrent accounts")
+    parser.add_argument("--poll", type=int, default=60, help="Scheduler poll interval (seconds)")
+    parser.add_argument("--headed", action="store_true", help="Run in headed mode")
+    parser.add_argument("--cleanup", type=int, help="Delete runs older than N days")
+    
+    args = parser.parse_args()
+    
+    if args.headed:
+        global HEADED_MODE
+        HEADED_MODE = True
+    
+    db = Database(DATABASE_URL)
+    await db.connect()
+    await db.apply_schema()
+    
+    try:
+        if args.cleanup:
+            await db.cleanup_old_runs(args.cleanup)
+            return
+        
+        if not args.mode:
+            parser.print_help()
+            return
+        
+        if args.mode == "setup":
+            await setup_mode(db)
+        
+        elif args.mode == "scheduler":
+            await run_scheduler(db, max_workers=args.workers, poll_interval=args.poll)
+        
+        elif args.mode == "once":
+            if not args.account_id:
+                log.error("--account-id required for 'once' mode")
+                return
+            
+            cfg = await db.get_account(args.account_id)
+            if not cfg:
+                log.error(f"Account #{args.account_id} not found")
+                return
+            
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=not HEADED_MODE)
+                try:
+                    await process_withdrawal(cfg, db, browser)
+                finally:
+                    await browser.close()
+    
+    finally:
+        await db.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("\n✅ Stopped by user")
+        sys.exit(0)
